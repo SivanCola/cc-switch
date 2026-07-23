@@ -171,11 +171,15 @@ async fn handle_messages_for_app(
         .await
         .map_err(|e| ProxyError::Internal(format!("Failed to read request body: {e}")))?
         .to_bytes();
-    let body: Value = serde_json::from_slice(&body_bytes)
+    let mut body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::Internal(format!("Failed to parse request body: {e}")))?;
 
     let mut ctx =
         RequestContext::new(&state, &body, &headers, app_type.clone(), tag, app_type_str).await?;
+    if let Some(route) = ctx.model_route.as_ref() {
+        super::codex_model_routes::sanitize_routed_request_body(&mut body, route, false)
+            .map_err(|error| ProxyError::InvalidRequest(error.to_string()))?;
+    }
 
     let raw_endpoint = uri
         .path_and_query()
@@ -800,11 +804,15 @@ async fn handle_responses_for_app(
         .map_err(|e| ProxyError::Internal(format!("Failed to read request body: {e}")))?
         .to_bytes();
     let body_bytes = decode_codex_request_body(&mut headers, body_bytes)?;
-    let body: Value = serde_json::from_slice(&body_bytes)
+    let mut body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::Internal(format!("Failed to parse request body: {e}")))?;
 
     let mut ctx =
         RequestContext::new(&state, &body, &headers, app_type.clone(), tag, app_type_str).await?;
+    if let Some(route) = ctx.model_route.as_ref() {
+        super::codex_model_routes::sanitize_routed_request_body(&mut body, route, false)
+            .map_err(|error| ProxyError::InvalidRequest(error.to_string()))?;
+    }
     let endpoint = endpoint_with_query(&uri, "/responses");
 
     let is_stream = body
@@ -937,11 +945,15 @@ async fn handle_responses_compact_for_app(
         .map_err(|e| ProxyError::Internal(format!("Failed to read request body: {e}")))?
         .to_bytes();
     let body_bytes = decode_codex_request_body(&mut headers, body_bytes)?;
-    let body: Value = serde_json::from_slice(&body_bytes)
+    let mut body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::Internal(format!("Failed to parse request body: {e}")))?;
 
     let mut ctx =
         RequestContext::new(&state, &body, &headers, app_type.clone(), tag, app_type_str).await?;
+    if let Some(route) = ctx.model_route.as_ref() {
+        super::codex_model_routes::sanitize_routed_request_body(&mut body, route, true)
+            .map_err(|error| ProxyError::InvalidRequest(error.to_string()))?;
+    }
     let endpoint = endpoint_with_query(&uri, "/responses/compact");
 
     let is_stream = body

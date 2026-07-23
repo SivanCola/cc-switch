@@ -5,6 +5,7 @@
 use crate::app_config::AppType;
 use crate::provider::Provider;
 use crate::proxy::{
+    codex_model_routes::{self, CodexModelRoute, CodexModelRouteResolution},
     extract_session_id,
     forwarder::RequestForwarder,
     server::ProxyState,
@@ -48,6 +49,10 @@ pub struct RequestContext {
     pub current_provider_id: String,
     /// 请求中的模型名称
     pub request_model: String,
+    /// Exact model-menu route selected for this request. `None` means the
+    /// request is using the native official fallback or legacy current-provider
+    /// routing.
+    pub model_route: Option<CodexModelRoute>,
     /// 实际发往上游的模型名（路由接管/模型映射后的真值，forward 成功后回填）。
     ///
     /// usage 归因的兜底顺序：上游响应回显 → outbound_model → request_model。
@@ -107,7 +112,7 @@ impl RequestContext {
         let optimizer_config = state.db.get_optimizer_config().unwrap_or_default();
         let copilot_optimizer_config = state.db.get_copilot_optimizer_config().unwrap_or_default();
 
-        let current_provider_id =
+        let configured_current_provider_id =
             crate::settings::get_current_provider(&app_type).unwrap_or_default();
 
         // 从请求体提取模型名称
@@ -129,19 +134,62 @@ impl RequestContext {
             session_result.client_provided
         );
 
-        // 使用共享的 ProviderRouter 选择 Provider（熔断器状态跨请求保持）
-        // 注意：只在这里调用一次，结果传递给 forwarder，避免重复消耗 HalfOpen 名额
-        let providers = state
-            .provider_router
-            .select_providers(app_type_str)
-            .await
-            .map_err(|e| match e {
-                crate::error::AppError::AllProvidersCircuitOpen => {
-                    ProxyError::AllProvidersCircuitOpen
-                }
-                crate::error::AppError::NoProvidersConfigured => ProxyError::NoProvidersConfigured,
-                _ => ProxyError::DatabaseError(e.to_string()),
-            })?;
+        // A Codex model-route manifest pins every request to one exact provider.
+        // It intentionally bypasses the global "current provider" selector so
+        // different Desktop tasks can use different suppliers concurrently.
+        let route_resolution = if app_type_str == "codex" {
+            codex_model_routes::resolve(&request_model)
+                .map_err(|error| ProxyError::ConfigError(error.to_string()))?
+        } else {
+            CodexModelRouteResolution::Disabled
+        };
+
+        let (providers, model_route, current_provider_id) = match route_resolution {
+            CodexModelRouteResolution::Routed(route) => {
+                let mut provider = state
+                    .db
+                    .get_provider_by_id(&route.provider_id, app_type_str)
+                    .map_err(|error| ProxyError::DatabaseError(error.to_string()))?
+                    .ok_or_else(|| {
+                        ProxyError::ConfigError(format!(
+                            "Codex model route '{}' references missing provider '{}'",
+                            route.slug, route.provider_id
+                        ))
+                    })?;
+                codex_model_routes::apply_route_to_provider(&mut provider, &route);
+                let provider_id = provider.id.clone();
+                (vec![provider], Some(route), provider_id)
+            }
+            CodexModelRouteResolution::Native { provider_id } => {
+                let provider = state
+                    .db
+                    .get_provider_by_id(&provider_id, app_type_str)
+                    .map_err(|error| ProxyError::DatabaseError(error.to_string()))?
+                    .ok_or_else(|| {
+                        ProxyError::ConfigError(format!(
+                            "Codex native model route references missing provider '{provider_id}'"
+                        ))
+                    })?;
+                (vec![provider], None, provider_id)
+            }
+            CodexModelRouteResolution::Disabled => {
+                // Existing CC Switch behavior when no external manifest exists.
+                let providers = state
+                    .provider_router
+                    .select_providers(app_type_str)
+                    .await
+                    .map_err(|e| match e {
+                        crate::error::AppError::AllProvidersCircuitOpen => {
+                            ProxyError::AllProvidersCircuitOpen
+                        }
+                        crate::error::AppError::NoProvidersConfigured => {
+                            ProxyError::NoProvidersConfigured
+                        }
+                        _ => ProxyError::DatabaseError(e.to_string()),
+                    })?;
+                (providers, None, configured_current_provider_id)
+            }
+        };
 
         let provider = providers
             .first()
@@ -164,6 +212,7 @@ impl RequestContext {
             providers,
             current_provider_id,
             request_model,
+            model_route,
             outbound_model: None,
             tag,
             app_type_str,
